@@ -9,32 +9,59 @@ import {
 } from 'vscode';
 import { logMessage } from './debug';
 import {
+  mergeNotes,
+  type NoteRecord,
+  type NotesMap,
+  sameNotes,
+  type SyncBase,
+} from './notes';
+import {
   globalScope,
+  isSyncableKey,
   type NotesScope,
   resolveScope,
 } from './scope';
+import { NoteStore } from './store';
 
-/** globalState key listing note keys registered for Settings Sync */
-const SYNCED_KEYS = 'syncedNoteKeys';
-
-const storageKey = (scopeKey: string) => `notes:${scopeKey}`;
+/** globalState key holding notes of every synced scope, see `mergeNotes` */
+const SYNCED_NOTES = 'notes';
+/** Local-only globalState key: when each scope was last in step with sync */
+const SYNC_BASE = 'syncBase';
+/** Prefix of keys used by version 0.1, copied to files on startup */
+const LEGACY_PREFIX = 'notes:';
+/** Wait for typing to pause before publishing notes for sync */
+const SYNC_DELAY = 1000;
 
 export default class ScratchpadProvider implements WebviewViewProvider {
   public static readonly viewType = 'scratchpad.scratchpadView';
 
   private context: ExtensionContext;
+  private store: NoteStore;
+  /** Notes of every scope, as last read from or written to disk */
+  private notes: NotesMap = {};
+  /** Resolves once the notes have been read for the first time */
+  private loaded: Promise<void>;
+  /** Labels of scopes seen in this window, used to name their files */
+  private labels = new Map<string, string>();
   /** Scope of the notes currently shown */
   private scope: NotesScope = globalScope;
   /** Resolved scopes by folder path, to avoid running git on every switch */
   private scopeCache = new Map<string, Promise<NotesScope>>();
   /** Incremented on every refresh so stale resolutions are ignored */
   private refreshId = 0;
+  /** Pending sync after an edit */
+  private syncTimeout?: ReturnType<typeof setTimeout>;
+  /** Syncs run one at a time */
+  private syncing: Promise<void> = Promise.resolve();
   /** WebviewView instance */
   private webviewView?: WebviewView;
 
   public constructor(context: ExtensionContext) {
     this.context = context;
+    this.store = new NoteStore(context.globalStorageUri.fsPath);
+    logMessage('Notes folder:', context.globalStorageUri.fsPath);
     this.registerSyncKeys();
+    this.loaded = this.load();
   }
 
   public resolveWebviewView(webviewView: WebviewView) {
@@ -53,7 +80,7 @@ export default class ScratchpadProvider implements WebviewViewProvider {
         logMessage('Received event from WebView:', event.type, event.key);
         switch (event.type) {
           case 'ready': {
-            this.sendNotes();
+            void this.loaded.then(() => this.sendNotes());
             break;
           }
           // Take the value from the WebView and save it to its scope
@@ -75,13 +102,6 @@ export default class ScratchpadProvider implements WebviewViewProvider {
     });
   }
 
-  /** Re-read the notes, e.g. after another window changed them */
-  public reload() {
-    if (this.webviewView?.visible) {
-      this.sendNotes();
-    }
-  }
-
   /** Forget cached scopes, e.g. after workspace trust or Git config changes */
   public clearCache() {
     this.scopeCache.clear();
@@ -100,6 +120,7 @@ export default class ScratchpadProvider implements WebviewViewProvider {
       }
       scope = await pending;
     }
+    await this.loaded;
 
     // A newer refresh started while we were waiting for git
     if (id !== this.refreshId || scope.key === this.scope.key) {
@@ -108,30 +129,125 @@ export default class ScratchpadProvider implements WebviewViewProvider {
 
     logMessage('Notes scope:', scope.key, scope.label);
     this.scope = scope;
-    if (scope.syncable) {
-      await this.addSyncKey(storageKey(scope.key));
-    }
+    this.labels.set(scope.key, scope.label);
     this.updateDescription();
     this.sendNotes();
   }
 
-  /** Re-register synced keys, e.g. after the sync setting changed */
+  /** Register the synced notes map, or nothing if sync is off */
   public registerSyncKeys() {
-    const enabled = workspace
-      .getConfiguration('scratchpad')
-      .get<boolean>('syncRepositoryNotes', true);
-    const keys = this.context.globalState.get<string[]>(SYNCED_KEYS, []);
     this.context.globalState.setKeysForSync(
-      enabled ? [SYNCED_KEYS, ...keys] : [],
+      this.syncEnabled() ? [SYNCED_NOTES] : [],
     );
   }
 
-  private async addSyncKey(key: string) {
-    const keys = this.context.globalState.get<string[]>(SYNCED_KEYS, []);
-    if (!keys.includes(key)) {
-      await this.context.globalState.update(SYNCED_KEYS, [...keys, key]);
-      this.registerSyncKeys();
+  /**
+   * Re-read notes from disk (picking up other windows and hand edits),
+   * merge them with notes synced from other machines, and publish the
+   * result. Never deletes notes: see `mergeNotes`.
+   */
+  public sync(): Promise<void> {
+    clearTimeout(this.syncTimeout);
+    this.syncTimeout = undefined;
+    this.syncing = this.syncing.then(() => this.runSync()).catch(showError);
+    return this.syncing;
+  }
+
+  private async load() {
+    try {
+      await this.migrateLegacyNotes();
+    } catch (error) {
+      showError(error);
     }
+    await this.sync();
+  }
+
+  private async runSync() {
+    const shownBefore = this.notes[this.scope.key]?.text;
+    const disk = await this.store.readAll();
+    // Keep edits made while we were reading whose writes are still queued
+    for (const [key, record] of Object.entries(this.notes)) {
+      if (!disk[key] || record.updatedAt > disk[key].updatedAt) {
+        disk[key] = record;
+      }
+    }
+    this.notes = disk;
+
+    if (this.syncEnabled()) {
+      const state = this.context.globalState;
+      const remote = state.get<NotesMap>(SYNCED_NOTES, {});
+      const local: NotesMap = {};
+      for (const [key, record] of Object.entries(this.notes)) {
+        if (isSyncableKey(key)) {
+          local[key] = record;
+        }
+      }
+
+      const result = mergeNotes(
+        local,
+        remote,
+        state.get<SyncBase>(SYNC_BASE, {}),
+      );
+      for (const { key, record } of result.conflicts) {
+        const file = await this.store.saveConflict(
+          key,
+          this.labels.get(key) ?? '',
+          record,
+        );
+        logMessage('Conflicting edits, kept the older text in', file);
+        void window.showWarningMessage(
+          `Scratchpad notes were edited on two machines. The older version was kept in ${file}`,
+        );
+      }
+      for (const [key, record] of Object.entries(result.toLocal)) {
+        logMessage('Synced notes from another machine:', key);
+        await this.store.write(key, this.labels.get(key) ?? '', record);
+        this.notes[key] = record;
+      }
+      if (!sameNotes(result.published, remote)) {
+        await state.update(SYNCED_NOTES, result.published);
+      }
+      await state.update(SYNC_BASE, result.base);
+    }
+
+    if (this.notes[this.scope.key]?.text !== shownBefore) {
+      this.sendNotes();
+    }
+  }
+
+  /**
+   * Copy notes kept in globalState by version 0.1 into files.
+   *
+   * The old keys are left untouched: the same profile can still be used by
+   * 0.1 (an Extension Development Host shares it with the installed
+   * extension), and Settings Sync would spread their removal to other
+   * machines still on 0.1. Notes that already have a file are skipped, so
+   * this is safe to run on every startup.
+   */
+  private async migrateLegacyNotes() {
+    const state = this.context.globalState;
+    const legacyKeys = state
+      .keys()
+      .filter((key) => key.startsWith(LEGACY_PREFIX));
+    if (legacyKeys.length === 0) {
+      return;
+    }
+
+    const existing = await this.store.readAll();
+    for (const legacyKey of legacyKeys) {
+      const key = legacyKey.slice(LEGACY_PREFIX.length);
+      const text = state.get<string>(legacyKey);
+      if (text && !existing[key]) {
+        logMessage('Copying notes from version 0.1 to a file:', key);
+        await this.store.write(key, '', { text, updatedAt: Date.now() });
+      }
+    }
+  }
+
+  private syncEnabled() {
+    return workspace
+      .getConfiguration('scratchpad')
+      .get<boolean>('syncRepositoryNotes', true);
   }
 
   /** Folder of the active editor, or the first workspace folder */
@@ -152,24 +268,31 @@ export default class ScratchpadProvider implements WebviewViewProvider {
   /** Send notes of the current scope to the WebView */
   private sendNotes() {
     const key = this.scope.key;
-    const value = this.context.globalState.get<string>(storageKey(key), '');
     void this.webviewView?.webview.postMessage({
       type: 'extension->webview',
       key,
-      value,
+      value: this.notes[key]?.text ?? '',
     });
   }
 
-  private async saveNotes(scopeKey: string, value: string) {
+  private async saveNotes(scopeKey: string, text: string) {
+    if ((this.notes[scopeKey]?.text ?? '') === text) {
+      return;
+    }
+    if (text === '') {
+      logMessage('Notes cleared:', scopeKey);
+    }
+    const record: NoteRecord = { text, updatedAt: Date.now() };
+    this.notes[scopeKey] = record;
     try {
-      await this.context.globalState.update(
-        storageKey(scopeKey),
-        value === '' ? undefined : value,
-      );
+      await this.store.write(scopeKey, this.labels.get(scopeKey) ?? '', record);
     } catch (error) {
-      if (error instanceof Error) {
-        void window.showErrorMessage(`Cannot save notes: ${error.message}`);
-      }
+      showError(error);
+      return;
+    }
+    if (isSyncableKey(scopeKey) && this.syncEnabled()) {
+      clearTimeout(this.syncTimeout);
+      this.syncTimeout = setTimeout(() => void this.sync(), SYNC_DELAY);
     }
   }
 
@@ -196,4 +319,10 @@ export default class ScratchpadProvider implements WebviewViewProvider {
 </body>
 </html>`;
   }
+}
+
+function showError(error: unknown) {
+  const message = error instanceof Error ? error.message : String(error);
+  logMessage('Error:', message);
+  void window.showErrorMessage(`Scratchpad: cannot save notes: ${message}`);
 }

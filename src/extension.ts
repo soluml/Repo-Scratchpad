@@ -22,15 +22,16 @@ export function activate(context: ExtensionContext) {
     workspace.onDidChangeConfiguration((event) => {
       if (event.affectsConfiguration('scratchpad.syncRepositoryNotes')) {
         provider.registerSyncKeys();
+        void provider.sync();
       }
     }),
     window.onDidChangeWindowState((state) => {
       if (state.focused) {
-        // Pick up remote changes (e.g. `git remote set-url`) and notes
-        // edited in another window
+        // Pick up remote changes (e.g. `git remote set-url`), notes edited
+        // in another window and notes synced from other machines
         provider.clearCache();
         refresh();
-        provider.reload();
+        void provider.sync();
       }
     }),
   );

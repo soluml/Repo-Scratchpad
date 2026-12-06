@@ -8,7 +8,8 @@ const debug = window.createOutputChannel(packageJson.displayName);
  */
 export function logMessage(...messages: unknown[]) {
   debug.appendLine(
-    messages
+    `[${new Date().toISOString()}] ` +
+      messages
       .map((x) =>
         typeof x === 'string' || typeof x === 'number' ? x : JSON.stringify(x),
       )

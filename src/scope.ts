@@ -42,6 +42,9 @@ async function getRemoteUrl(cwd: string): Promise<string | undefined> {
   return first ? git(cwd, ['remote', 'get-url', first]) : undefined;
 }
 
+/** Whether a scope key may be synced: only repositories with a remote */
+export const isSyncableKey = (key: string) => key.startsWith('repo:');
+
 /** Notes scope used when no folder is open, same as the original Notebox */
 export const globalScope: NotesScope = {
   key: 'global',

@@ -37,9 +37,24 @@ Remotes are matched on `origin` (or the first remote), normalized so `git@github
 
 In untrusted workspaces Git is not run, so notes fall back to the directory scope.
 
+### Where notes are stored
+
+Each scope's notes are a Markdown file in the extension's storage folder, for example `~/.config/Code/User/globalStorage/soluml.repo-scratchpad/owner-repo--repo-<id>.md` (under `~/.vscode-server/data/User/…` in remote sessions). The file name starts with the repository or folder name so you can find it, and you can edit the files directly: changes show up the next time the window gets focus. The **Repo Scratchpad** output channel logs the exact folder.
+
+### Sync
+
+Repository notes are synced through a single Settings Sync entry that holds every repository's notes with the time they were last edited. Each machine merges it with its own files, one repository at a time:
+
+- Notes this machine hasn't seen are added, so a new install gets all your repository notes.
+- Notes missing from the synced entry are never deleted locally; they are published again.
+- When notes differ, the newer edit wins. If the same notes were edited on two machines between syncs, the older version is kept in the `conflicts` folder next to the notes, and you get a warning.
+- Clearing notes is recorded with its time, so it syncs like any other edit.
+
+Notes stored by version 0.1 are moved to files the first time 0.2 runs.
+
 ### Settings
 
-- `scratchpad.syncRepositoryNotes` (default `true`): sync repository notes with VS Code Settings Sync. This requires Settings Sync to be on with **Extensions** selected (extension state syncs as part of that category).
+- `scratchpad.syncRepositoryNotes` (default `true`): sync repository notes with VS Code Settings Sync. This requires Settings Sync to be on with **Extensions** selected (extension state syncs as part of that category). Notes are always kept in local files as well.
 
 ## Development
 

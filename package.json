@@ -10,7 +10,7 @@
     "git",
     "repository"
   ],
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "soluml",
   "license": "MIT",
   "icon": "images/icon.png",
@@ -64,7 +64,7 @@
         "scratchpad.syncRepositoryNotes": {
           "type": "boolean",
           "default": true,
-          "description": "Sync notes for Git repositories with a remote across machines via VS Code Settings Sync."
+          "description": "Sync notes for Git repositories with a remote across machines via VS Code Settings Sync. Notes are always kept in local files too, so sync never deletes them."
         }
       }
     }
