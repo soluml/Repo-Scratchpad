@@ -11,6 +11,7 @@ import {
 import { logMessage } from './debug';
 import {
   mergeNotes,
+  planLegacyMigration,
   type NoteRecord,
   type NotesMap,
   sameNotes,
@@ -30,6 +31,8 @@ const SYNCED_NOTES = 'notes';
 const SYNC_BASE = 'syncBase';
 /** Prefix of keys used by version 0.1, copied to files on startup */
 const LEGACY_PREFIX = 'notes:';
+/** Local-only globalState key: scopes whose 0.1 notes were copied to files */
+const MIGRATED = 'migratedLegacyNotes';
 /** Wait for typing to pause before publishing notes for sync */
 const SYNC_DELAY = 1000;
 
@@ -43,6 +46,7 @@ export default class ScratchpadProvider implements WebviewViewProvider {
   /** globalState keys for sync, kept apart in development */
   private syncedNotesKey = SYNCED_NOTES;
   private syncBaseKey = SYNC_BASE;
+  private migratedKey = MIGRATED;
   /** Notes of every scope, as last read from or written to disk */
   private notes: NotesMap = {};
   /** Resolves once the notes have been read for the first time */
@@ -73,6 +77,7 @@ export default class ScratchpadProvider implements WebviewViewProvider {
       folder += '-development';
       this.syncedNotesKey += '-development';
       this.syncBaseKey += '-development';
+      this.migratedKey += '-development';
     }
     this.store = new NoteStore(folder);
     logMessage('Notes folder:', folder);
@@ -232,32 +237,47 @@ export default class ScratchpadProvider implements WebviewViewProvider {
   }
 
   /**
-   * Copy notes kept in globalState by version 0.1 into files.
+   * Copy notes kept in globalState by version 0.1 into files, once per
+   * scope (see `planLegacyMigration`).
    *
    * The old keys are left untouched: the same profile can still be used by
    * 0.1 (an Extension Development Host shares it with the installed
    * extension), and Settings Sync would spread their removal to other
-   * machines still on 0.1. Notes that already have a file are skipped, so
-   * this is safe to run on every startup.
+   * machines still on 0.1.
    */
   private async migrateLegacyNotes() {
     const state = this.context.globalState;
-    const legacyKeys = state
-      .keys()
-      .filter((key) => key.startsWith(LEGACY_PREFIX));
-    if (legacyKeys.length === 0) {
+    const legacy: Record<string, string | undefined> = {};
+    for (const legacyKey of state.keys()) {
+      if (legacyKey.startsWith(LEGACY_PREFIX)) {
+        legacy[legacyKey.slice(LEGACY_PREFIX.length)] =
+          state.get<string>(legacyKey);
+      }
+    }
+    const migrated = state.get<string[]>(this.migratedKey, []);
+    if (Object.keys(legacy).every((key) => migrated.includes(key))) {
       return;
     }
 
-    const existing = await this.store.readAll();
-    for (const legacyKey of legacyKeys) {
-      const key = legacyKey.slice(LEGACY_PREFIX.length);
-      const text = state.get<string>(legacyKey);
-      if (text && !existing[key]) {
-        logMessage('Copying notes from version 0.1 to a file:', key);
-        await this.store.write(key, '', { text, updatedAt: Date.now() });
-      }
+    const plan = planLegacyMigration(
+      legacy,
+      await this.store.readAll(),
+      migrated,
+      Date.now(),
+    );
+    for (const { key, record } of plan.conflicts) {
+      const file = await this.store.saveConflict(key, '', record);
+      logMessage('Notes from version 0.1 replaced a newer file, kept it in', file);
+      void window.showWarningMessage(
+        `Scratchpad restored notes from the previous version. The notes they replaced were kept in ${file}`,
+      );
     }
+    for (const [key, record] of Object.entries(plan.toLocal)) {
+      logMessage('Copying notes from version 0.1 to a file:', key);
+      await this.store.write(key, '', record);
+    }
+    // Only mark notes as copied once their files are written
+    await state.update(this.migratedKey, plan.migrated);
   }
 
   private syncEnabled() {

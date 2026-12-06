@@ -100,3 +100,48 @@ export function sameNotes(a: NotesMap, b: NotesMap): boolean {
     )
   );
 }
+
+export interface LegacyMigration {
+  /** Records to write to local files */
+  toLocal: NotesMap;
+  /** Local versions replaced by version 0.1 notes, to keep as conflicts */
+  conflicts: Array<{ key: string; record: NoteRecord }>;
+  /** Every legacy key handled, to skip on later startups */
+  migrated: string[];
+}
+
+/**
+ * Work out how to copy notes from version 0.1 (text by scope key) into
+ * files. Each key is copied once: `migrated` lists keys already handled.
+ *
+ * A file can already exist when an earlier 0.2 build ran on the same
+ * profile and 0.1 was used again since. The 0.1 text is then the one the
+ * user saw last, so it wins, and the file's text is kept as a conflict.
+ */
+export function planLegacyMigration(
+  legacy: Record<string, string | undefined>,
+  local: NotesMap,
+  migrated: readonly string[],
+  now: number,
+): LegacyMigration {
+  const result: LegacyMigration = {
+    toLocal: {},
+    conflicts: [],
+    migrated: [...migrated],
+  };
+  for (const [key, text] of Object.entries(legacy)) {
+    if (migrated.includes(key)) {
+      continue;
+    }
+    result.migrated.push(key);
+    const existing = local[key];
+    if (!text || existing?.text === text) {
+      continue;
+    }
+    result.toLocal[key] = { text, updatedAt: now };
+    if (existing && existing.text !== '') {
+      result.conflicts.push({ key, record: existing });
+    }
+  }
+  return result;
+}

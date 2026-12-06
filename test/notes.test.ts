@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mergeNotes, type NoteRecord, sameNotes } from '../src/notes.ts';
+import {
+  mergeNotes,
+  type NoteRecord,
+  planLegacyMigration,
+  sameNotes,
+} from '../src/notes.ts';
 
 const note = (text: string, updatedAt: number): NoteRecord => ({
   text,
@@ -93,4 +98,55 @@ test('exact timestamp ties resolve the same way on both machines', () => {
     mergeNotes(a, b, {}).published,
     mergeNotes(b, a, {}).published,
   );
+});
+
+test('0.1 notes are copied to files when there are none', () => {
+  const plan = planLegacyMigration({ 'repo:a': 'old notes' }, {}, [], 500);
+  assert.deepEqual(plan.toLocal, { 'repo:a': note('old notes', 500) });
+  assert.deepEqual(plan.conflicts, []);
+  assert.deepEqual(plan.migrated, ['repo:a']);
+});
+
+test('0.1 notes win over a file left by an earlier 0.2 run', () => {
+  const stale = note('copied at 20:19', 100);
+  const plan = planLegacyMigration(
+    { 'repo:a': 'restored and edited in 0.1' },
+    { 'repo:a': stale },
+    [],
+    500,
+  );
+  assert.deepEqual(plan.toLocal, {
+    'repo:a': note('restored and edited in 0.1', 500),
+  });
+  assert.deepEqual(plan.conflicts, [{ key: 'repo:a', record: stale }]);
+});
+
+test('matching files are left alone', () => {
+  const plan = planLegacyMigration(
+    { 'repo:a': 'same' },
+    { 'repo:a': note('same', 100) },
+    [],
+    500,
+  );
+  assert.deepEqual(plan.toLocal, {});
+  assert.deepEqual(plan.conflicts, []);
+  assert.deepEqual(plan.migrated, ['repo:a']);
+});
+
+test('0.1 notes are copied only once, so later edits are not overwritten', () => {
+  const plan = planLegacyMigration(
+    { 'repo:a': 'old notes', 'repo:b': 'new in 0.1' },
+    { 'repo:a': note('edited in 0.2', 900) },
+    ['repo:a'],
+    1000,
+  );
+  assert.deepEqual(plan.toLocal, { 'repo:b': note('new in 0.1', 1000) });
+  assert.deepEqual(plan.conflicts, []);
+  assert.deepEqual(plan.migrated, ['repo:a', 'repo:b']);
+});
+
+test('files left by 0.1 notes without a 0.1 copy are kept', () => {
+  const plan = planLegacyMigration({}, { 'repo:a': note('only here', 100) }, [], 500);
+  assert.deepEqual(plan.toLocal, {});
+  assert.deepEqual(plan.migrated, []);
 });

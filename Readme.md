@@ -50,7 +50,7 @@ Repository notes are synced through a single Settings Sync entry that holds ever
 - When notes differ, the newer edit wins. If the same notes were edited on two machines between syncs, the older version is kept in the `conflicts` folder next to the notes, and you get a warning.
 - Clearing notes is recorded with its time, so it syncs like any other edit.
 
-Notes stored by version 0.1 are moved to files the first time 0.2 runs.
+Notes stored by version 0.1 are copied to files the first time 0.2 runs. If a file already exists with different text (for example from an earlier 0.2 build), the 0.1 notes win and the file is kept in the `conflicts` folder.
 
 ### Settings
 
