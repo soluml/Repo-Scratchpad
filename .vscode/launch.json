@@ -7,7 +7,6 @@
       "request": "launch",
       "runtimeExecutable": "${execPath}",
       "args": [
-        "--profile-temp",
         "--extensionDevelopmentPath=${workspaceRoot}"
       ],
       "sourceMaps": true,
@@ -22,7 +21,6 @@
       "request": "launch",
       "runtimeExecutable": "${execPath}",
       "args": [
-        "--profile-temp",
         "--extensionDevelopmentPath=${workspaceRoot}",
         "--extensionTestsPath=${workspaceRoot}/out/test"
       ],

@@ -1,5 +1,6 @@
 import {
   type ExtensionContext,
+  ExtensionMode,
   Uri,
   type Webview,
   type WebviewView,
@@ -37,6 +38,11 @@ export default class ScratchpadProvider implements WebviewViewProvider {
 
   private context: ExtensionContext;
   private store: NoteStore;
+  /** Running in an Extension Development Host, see the constructor */
+  private development: boolean;
+  /** globalState keys for sync, kept apart in development */
+  private syncedNotesKey = SYNCED_NOTES;
+  private syncBaseKey = SYNC_BASE;
   /** Notes of every scope, as last read from or written to disk */
   private notes: NotesMap = {};
   /** Resolves once the notes have been read for the first time */
@@ -58,8 +64,18 @@ export default class ScratchpadProvider implements WebviewViewProvider {
 
   public constructor(context: ExtensionContext) {
     this.context = context;
-    this.store = new NoteStore(context.globalStorageUri.fsPath);
-    logMessage('Notes folder:', context.globalStorageUri.fsPath);
+    // An Extension Development Host shares the profile and storage folder
+    // with the installed extension, so keep its notes apart and never
+    // register them for Settings Sync
+    this.development = context.extensionMode !== ExtensionMode.Production;
+    let folder = context.globalStorageUri.fsPath;
+    if (this.development) {
+      folder += '-development';
+      this.syncedNotesKey += '-development';
+      this.syncBaseKey += '-development';
+    }
+    this.store = new NoteStore(folder);
+    logMessage('Notes folder:', folder);
     this.registerSyncKeys();
     this.loaded = this.load();
   }
@@ -137,7 +153,7 @@ export default class ScratchpadProvider implements WebviewViewProvider {
   /** Register the synced notes map, or nothing if sync is off */
   public registerSyncKeys() {
     this.context.globalState.setKeysForSync(
-      this.syncEnabled() ? [SYNCED_NOTES] : [],
+      this.syncEnabled() && !this.development ? [SYNCED_NOTES] : [],
     );
   }
 
@@ -175,7 +191,7 @@ export default class ScratchpadProvider implements WebviewViewProvider {
 
     if (this.syncEnabled()) {
       const state = this.context.globalState;
-      const remote = state.get<NotesMap>(SYNCED_NOTES, {});
+      const remote = state.get<NotesMap>(this.syncedNotesKey, {});
       const local: NotesMap = {};
       for (const [key, record] of Object.entries(this.notes)) {
         if (isSyncableKey(key)) {
@@ -186,7 +202,7 @@ export default class ScratchpadProvider implements WebviewViewProvider {
       const result = mergeNotes(
         local,
         remote,
-        state.get<SyncBase>(SYNC_BASE, {}),
+        state.get<SyncBase>(this.syncBaseKey, {}),
       );
       for (const { key, record } of result.conflicts) {
         const file = await this.store.saveConflict(
@@ -205,9 +221,9 @@ export default class ScratchpadProvider implements WebviewViewProvider {
         this.notes[key] = record;
       }
       if (!sameNotes(result.published, remote)) {
-        await state.update(SYNCED_NOTES, result.published);
+        await state.update(this.syncedNotesKey, result.published);
       }
-      await state.update(SYNC_BASE, result.base);
+      await state.update(this.syncBaseKey, result.base);
     }
 
     if (this.notes[this.scope.key]?.text !== shownBefore) {
