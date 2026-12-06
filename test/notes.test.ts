@@ -12,92 +12,180 @@ const note = (text: string, updatedAt: number): NoteRecord => ({
   updatedAt,
 });
 
+const A = 'machine-a';
+const B = 'machine-b';
+const from = (
+  machine: string,
+  text: string,
+  updatedAt: number,
+  seen?: number,
+): NoteRecord => ({
+  text,
+  updatedAt,
+  machine,
+  ...(seen !== undefined && { seen }),
+});
+
 test('a new install receives notes it has never seen', () => {
-  const remote = { 'repo:a': note('from elsewhere', 100) };
-  const result = mergeNotes({}, remote, {});
+  const remote = { 'repo:a': from(B, 'from elsewhere', 100) };
+  const result = mergeNotes({}, remote, {}, A);
   assert.deepEqual(result.toLocal, remote);
   assert.deepEqual(result.published, remote);
+  assert.deepEqual(result.received, remote);
   assert.deepEqual(result.conflicts, []);
 });
 
 test('notes missing from the synced map are kept and published again', () => {
   // The failure from 0.1: another machine published without this repo
   const local = { 'repo:a': note('keep me', 100) };
-  const remote = { 'repo:b': note('other repo', 200) };
-  const result = mergeNotes(local, remote, { 'repo:a': 100 });
+  const remote = { 'repo:b': from(B, 'other repo', 200) };
+  const result = mergeNotes(local, remote, {}, A);
   assert.deepEqual(result.toLocal, { 'repo:b': remote['repo:b'] });
-  assert.deepEqual(result.published, { ...local, ...remote });
+  assert.deepEqual(result.published, {
+    'repo:a': from(A, 'keep me', 100),
+    'repo:b': remote['repo:b'],
+  });
 });
 
 test('notes missing locally are restored from the synced map', () => {
-  const remote = { 'repo:a': note('restore me', 100) };
-  const result = mergeNotes({}, remote, { 'repo:a': 100 });
+  const remote = { 'repo:a': from(B, 'restore me', 100) };
+  const result = mergeNotes({}, remote, remote, A);
   assert.deepEqual(result.toLocal, remote);
   assert.deepEqual(result.published, remote);
 });
 
-test('the newer edit wins without a conflict when only one side changed', () => {
-  const local = { 'repo:a': note('old', 100) };
-  const remote = { 'repo:a': note('new', 200) };
-  const pulled = mergeNotes(local, remote, { 'repo:a': 100 });
-  assert.deepEqual(pulled.toLocal, remote);
-  assert.deepEqual(pulled.published, remote);
-  assert.deepEqual(pulled.conflicts, []);
-  assert.deepEqual(pulled.base, { 'repo:a': 200 });
+test('an edit based on the other machine\'s version is an update', () => {
+  // A received B's version at 100, then edited at 200
+  const received = { 'repo:a': from(B, 'v1', 100) };
+  const local = { 'repo:a': note('v2', 200) };
+  const onA = mergeNotes(local, received, received, A);
+  const published = onA.published['repo:a'];
+  assert.deepEqual(published, from(A, 'v2', 200, 100));
+  assert.deepEqual(onA.conflicts, []);
 
-  const pushed = mergeNotes(remote, local, { 'repo:a': 100 });
-  assert.deepEqual(pushed.toLocal, {});
-  assert.deepEqual(pushed.published, remote);
-  assert.deepEqual(pushed.conflicts, []);
+  // B had not edited since: it takes A's edit without a conflict
+  const onB = mergeNotes(
+    { 'repo:a': note('v1', 100) },
+    { 'repo:a': published },
+    {},
+    B,
+  );
+  assert.deepEqual(onB.toLocal, { 'repo:a': published });
+  assert.deepEqual(onB.conflicts, []);
 });
 
-test('edits on both sides keep the older text as a conflict', () => {
-  const local = { 'repo:a': note('mine', 300) };
-  const remote = { 'repo:a': note('theirs', 200) };
-  const result = mergeNotes(local, remote, { 'repo:a': 100 });
-  assert.deepEqual(result.published, local);
-  assert.deepEqual(result.toLocal, {});
-  assert.deepEqual(result.conflicts, [
-    { key: 'repo:a', record: remote['repo:a'] },
-  ]);
+test('publishing an edit locally does not hide a conflict', () => {
+  // Test 2: both machines edit the shared version (100) without syncing.
+  const shared = from(B, 'shared', 100);
+  // A edits at 300 and publishes it to its own synced map
+  const aPublished = mergeNotes(
+    { 'repo:a': note('edit on A', 300) },
+    { 'repo:a': shared },
+    { 'repo:a': shared },
+    A,
+  );
+  assert.deepEqual(aPublished.conflicts, []);
+  const aEdit = aPublished.published['repo:a'];
+
+  // B's later edit (400) arrives: A must keep its own text
+  const bEdit = from(B, 'edit on B', 400, 0);
+  const onA = mergeNotes(
+    { 'repo:a': note('edit on A', 300) },
+    { 'repo:a': bEdit },
+    aPublished.received,
+    A,
+  );
+  assert.deepEqual(onA.toLocal, { 'repo:a': bEdit });
+  assert.deepEqual(onA.conflicts, [{ key: 'repo:a', record: aEdit }]);
+
+  // B, merging A's edit, keeps it too
+  const onB = mergeNotes(
+    { 'repo:a': note('edit on B', 400) },
+    { 'repo:a': aEdit },
+    {},
+    B,
+  );
+  assert.deepEqual(onB.published['repo:a'].text, 'edit on B');
+  assert.deepEqual(onB.conflicts, [{ key: 'repo:a', record: aEdit }]);
 });
 
-test('differing notes with no shared history keep both', () => {
-  const local = { 'repo:a': note('mine', 100) };
-  const remote = { 'repo:a': note('theirs', 200) };
-  const result = mergeNotes(local, remote, {});
-  assert.deepEqual(result.toLocal, remote);
-  assert.deepEqual(result.conflicts, [
-    { key: 'repo:a', record: local['repo:a'] },
-  ]);
+test('several edits on one machine are not conflicts', () => {
+  const remote = { 'repo:a': from(A, 'second edit', 200, 50) };
+  const result = mergeNotes(
+    {},
+    remote,
+    {},
+    B,
+  );
+  assert.deepEqual(result.conflicts, []);
+
+  const own = mergeNotes(
+    { 'repo:a': note('third edit', 300) },
+    { 'repo:a': from(A, 'second edit', 200) },
+    {},
+    A,
+  );
+  assert.deepEqual(own.conflicts, []);
+  assert.equal(own.published['repo:a'].text, 'third edit');
 });
 
 test('clearing notes is synced and does not count as a conflict', () => {
-  const local = { 'repo:a': note('', 300) };
-  const remote = { 'repo:a': note('text', 100) };
-  const result = mergeNotes(local, remote, { 'repo:a': 100 });
-  assert.deepEqual(result.published, local);
-  assert.deepEqual(result.conflicts, []);
+  // A cleared notes it had received from B
+  const fromB = { 'repo:a': from(B, 'text', 100) };
+  const cleared = mergeNotes({ 'repo:a': note('', 300) }, fromB, fromB, A);
+  assert.equal(cleared.published['repo:a'].text, '');
+  assert.deepEqual(cleared.conflicts, []);
 
-  const pulled = mergeNotes(remote, local, { 'repo:a': 100 });
-  assert.deepEqual(pulled.toLocal, local);
+  const pulled = mergeNotes(
+    { 'repo:a': note('text', 100) },
+    { 'repo:a': from(A, '', 300, 100) },
+    {},
+    B,
+  );
+  assert.deepEqual(pulled.toLocal, { 'repo:a': from(A, '', 300, 100) });
+  assert.deepEqual(pulled.conflicts, []);
 });
 
 test('matching notes need no changes', () => {
-  const notes = { 'repo:a': note('same', 100) };
-  const result = mergeNotes(notes, { ...notes }, {});
+  const synced = from(B, 'same', 100);
+  const result = mergeNotes(
+    { 'repo:a': note('same', 100) },
+    { 'repo:a': synced },
+    { 'repo:a': synced },
+    A,
+  );
   assert.deepEqual(result.toLocal, {});
   assert.deepEqual(result.conflicts, []);
-  assert.ok(sameNotes(result.published, notes));
+  assert.ok(sameNotes(result.published, { 'repo:a': synced }));
+});
+
+test('records from earlier builds without machine info keep both texts', () => {
+  const result = mergeNotes(
+    { 'repo:a': note('mine', 100) },
+    { 'repo:a': note('theirs', 200) },
+    {},
+    A,
+  );
+  assert.equal(result.published['repo:a'].text, 'theirs');
+  assert.deepEqual(result.conflicts, [
+    { key: 'repo:a', record: from(A, 'mine', 100) },
+  ]);
 });
 
 test('exact timestamp ties resolve the same way on both machines', () => {
-  const a = { 'repo:a': note('apple', 100) };
-  const b = { 'repo:a': note('banana', 100) };
-  assert.deepEqual(
-    mergeNotes(a, b, {}).published,
-    mergeNotes(b, a, {}).published,
+  const onA = mergeNotes(
+    { 'repo:a': note('apple', 100) },
+    { 'repo:a': from(B, 'banana', 100) },
+    {},
+    A,
   );
+  const onB = mergeNotes(
+    { 'repo:a': note('banana', 100) },
+    { 'repo:a': from(A, 'apple', 100) },
+    {},
+    B,
+  );
+  assert.equal(onA.published['repo:a'].text, onB.published['repo:a'].text);
 });
 
 test('0.1 notes are copied to files when there are none', () => {

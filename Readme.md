@@ -47,8 +47,10 @@ Repository notes are synced through a single Settings Sync entry that holds ever
 
 - Notes this machine hasn't seen are added, so a new install gets all your repository notes.
 - Notes missing from the synced entry are never deleted locally; they are published again.
-- When notes differ, the newer edit wins. If the same notes were edited on two machines between syncs, the older version is kept in the `conflicts` folder next to the notes, and you get a warning.
+- When notes differ, the newer edit wins. If the same notes were edited on two machines without either seeing the other's edit, the older version is kept in the `conflicts` folder next to the notes, and you get a warning.
 - Clearing notes is recorded with its time, so it syncs like any other edit.
+
+Using WSL, SSH or containers? Settings Sync runs on your local VS Code, so keep Repo Scratchpad on the same version locally and in the remote, or notes won't sync. Extensions installed from the Marketplace update together; this matters if you install a `.vsix` by hand.
 
 Notes stored by version 0.1 are copied to files the first time 0.2 runs. If a file already exists with different text (for example from an earlier 0.2 build), the 0.1 notes win and the file is kept in the `conflicts` folder.
 

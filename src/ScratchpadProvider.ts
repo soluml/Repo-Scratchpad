@@ -1,5 +1,6 @@
 import {
   type ExtensionContext,
+  env,
   ExtensionMode,
   Uri,
   type Webview,
@@ -15,7 +16,6 @@ import {
   type NoteRecord,
   type NotesMap,
   sameNotes,
-  type SyncBase,
 } from './notes';
 import {
   globalScope,
@@ -27,8 +27,10 @@ import { NoteStore } from './store';
 
 /** globalState key holding notes of every synced scope, see `mergeNotes` */
 const SYNCED_NOTES = 'notes';
-/** Local-only globalState key: when each scope was last in step with sync */
-const SYNC_BASE = 'syncBase';
+/** Local-only globalState key: last note taken in from another machine */
+const RECEIVED = 'receivedNotes';
+/** Local-only key used by early 0.2 builds, replaced by RECEIVED */
+const OLD_SYNC_BASE = 'syncBase';
 /** Prefix of keys used by version 0.1, copied to files on startup */
 const LEGACY_PREFIX = 'notes:';
 /** Local-only globalState key: scopes whose 0.1 notes were copied to files */
@@ -45,7 +47,7 @@ export default class ScratchpadProvider implements WebviewViewProvider {
   private development: boolean;
   /** globalState keys for sync, kept apart in development */
   private syncedNotesKey = SYNCED_NOTES;
-  private syncBaseKey = SYNC_BASE;
+  private receivedKey = RECEIVED;
   private migratedKey = MIGRATED;
   /** Notes of every scope, as last read from or written to disk */
   private notes: NotesMap = {};
@@ -76,7 +78,7 @@ export default class ScratchpadProvider implements WebviewViewProvider {
     if (this.development) {
       folder += '-development';
       this.syncedNotesKey += '-development';
-      this.syncBaseKey += '-development';
+      this.receivedKey += '-development';
       this.migratedKey += '-development';
     }
     this.store = new NoteStore(folder);
@@ -207,7 +209,8 @@ export default class ScratchpadProvider implements WebviewViewProvider {
       const result = mergeNotes(
         local,
         remote,
-        state.get<SyncBase>(this.syncBaseKey, {}),
+        state.get<NotesMap>(this.receivedKey, {}),
+        env.machineId,
       );
       for (const { key, record } of result.conflicts) {
         const file = await this.store.saveConflict(
@@ -217,7 +220,7 @@ export default class ScratchpadProvider implements WebviewViewProvider {
         );
         logMessage('Conflicting edits, kept the older text in', file);
         void window.showWarningMessage(
-          `Scratchpad notes were edited on two machines. The older version was kept in ${file}`,
+          `Scratchpad notes were edited on two machines at once. The older version was kept in ${file}`,
         );
       }
       for (const [key, record] of Object.entries(result.toLocal)) {
@@ -228,7 +231,21 @@ export default class ScratchpadProvider implements WebviewViewProvider {
       if (!sameNotes(result.published, remote)) {
         await state.update(this.syncedNotesKey, result.published);
       }
-      await state.update(this.syncBaseKey, result.base);
+      await state.update(this.receivedKey, result.received);
+      if (state.get(OLD_SYNC_BASE) !== undefined && !this.development) {
+        await state.update(OLD_SYNC_BASE, undefined);
+      }
+      logMessage(
+        'Merged synced notes:',
+        Object.keys(remote).length,
+        'received,',
+        Object.keys(local).length,
+        'local,',
+        Object.keys(result.toLocal).length,
+        'updated,',
+        result.conflicts.length,
+        'conflicts',
+      );
     }
 
     if (this.notes[this.scope.key]?.text !== shownBefore) {
